@@ -1,635 +1,159 @@
-from typing import Tuple
-
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-
-class ConvBNAct(nn.Sequential):
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        kernel_size,
-        stride=1,
-        padding=0,
-        dilation=1,
-        groups=1,
-        activation: bool = True,
-    ) -> None:
-        layers = [
-            nn.Conv2d(
-                in_channels,
-                out_channels,
-                kernel_size=kernel_size,
-                stride=stride,
-                padding=padding,
-                dilation=dilation,
-                groups=groups,
-                bias=False,
-            ),
-            nn.BatchNorm2d(out_channels),
-        ]
-
-        if activation:
-            layers.append(nn.SiLU(inplace=True))
-
-        super().__init__(*layers)
-
-
+# 注意力模块
 class ChannelAttention(nn.Module):
-    """显式 mean/amax 聚合，避免确定性池化反向警告。"""
-
-    def __init__(self, channels: int, ratio: int = 16) -> None:
-        super().__init__()
-
-        hidden = max(8, channels // ratio)
-
-        self.mlp = nn.Sequential(
-            nn.Conv2d(
-                channels,
-                hidden,
-                kernel_size=1,
-                bias=True,
-            ),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(
-                hidden,
-                channels,
-                kernel_size=1,
-                bias=True,
-            ),
+    def __init__(self, in_planes, ratio=16):
+        super(ChannelAttention, self).__init__()
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.max_pool = nn.AdaptiveMaxPool2d(1)
+        self.fc = nn.Sequential(
+            nn.Conv2d(in_planes, in_planes // ratio, 1, bias=False),
+            nn.ReLU(),
+            nn.Conv2d(in_planes // ratio, in_planes, 1, bias=False)
         )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        avg = x.mean(
-            dim=(-2, -1),
-            keepdim=True,
-        )
-
-        mx = x.amax(
-            dim=(-2, -1),
-            keepdim=True,
-        )
-
-        gate = torch.sigmoid(
-            self.mlp(avg) + self.mlp(mx)
-        )
-
-        return x * gate
-
+        self.sigmoid = nn.Sigmoid()
+    def forward(self, x):
+        return self.sigmoid(self.fc(self.avg_pool(x)) + self.fc(self.max_pool(x)))
 
 class SpatialAttention(nn.Module):
-    def __init__(
-        self,
-        kernel_size: int = 7,
-    ) -> None:
-        super().__init__()
+    def __init__(self, kernel_size=7):
+        super(SpatialAttention, self).__init__()
+        self.conv1 = nn.Conv2d(2, 1, kernel_size, padding=kernel_size//2, bias=False)
+        self.sigmoid = nn.Sigmoid()
+    def forward(self, x):
+        avg_out = torch.mean(x, dim=1, keepdim=True)
+        max_out, _ = torch.max(x, dim=1, keepdim=True)
+        return self.sigmoid(self.conv1(torch.cat([avg_out, max_out], dim=1)))
 
-        self.conv = nn.Conv2d(
-            2,
-            1,
-            kernel_size=kernel_size,
-            padding=kernel_size // 2,
-            bias=False,
-        )
-
-    def forward(
-        self,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        avg = x.mean(
-            dim=1,
-            keepdim=True,
-        )
-
-        mx = x.amax(
-            dim=1,
-            keepdim=True,
-        )
-
-        gate = torch.sigmoid(
-            self.conv(
-                torch.cat(
-                    [avg, mx],
-                    dim=1,
-                )
-            )
-        )
-
-        return x * gate
-
-
-class CBAM(nn.Module):
-    def __init__(
-        self,
-        channels: int,
-    ) -> None:
-        super().__init__()
-
-        self.channel = ChannelAttention(
-            channels
-        )
-
-        self.spatial = SpatialAttention()
-
-    def forward(
-        self,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        x = self.channel(x)
-        x = self.spatial(x)
-
-        return x
-
-
-class MultiScaleResidualBlock(nn.Module):
-    """
-    双流多尺度残差块：
-
-    Crackle 分支：
-        使用非对称卷积，强调短时瞬态结构。
-
-    Wheeze 分支：
-        使用时间方向扩张卷积，扩大持续声音感受野。
-    """
-
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        stride: Tuple[int, int] = (1, 1),
-        time_dilation: int = 2,
-        dropout: float = 0.0,
-    ) -> None:
-        super().__init__()
-
-        branch_channels = out_channels // 2
-
+# 创新多尺度物理块
+class MultiScalePhysicsBlock(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super(MultiScalePhysicsBlock, self).__init__()
         self.crackle_stream = nn.Sequential(
-            ConvBNAct(
-                in_channels,
-                branch_channels,
-                kernel_size=(1, 5),
-                stride=stride,
-                padding=(0, 2),
-            ),
-            ConvBNAct(
-                branch_channels,
-                branch_channels,
-                kernel_size=(5, 1),
-                padding=(2, 0),
-            ),
+            nn.Conv2d(in_channels, out_channels // 2, kernel_size=(1, 3), padding=(0, 1), bias=False),
+            nn.BatchNorm2d(out_channels // 2),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels // 2, out_channels // 2, kernel_size=(3, 1), padding=(1, 0), bias=False),
+            nn.BatchNorm2d(out_channels // 2),
+            nn.ReLU(inplace=True)
         )
-
         self.wheeze_stream = nn.Sequential(
-            ConvBNAct(
-                in_channels,
-                branch_channels,
-                kernel_size=(3, 3),
-                stride=stride,
-                padding=(1, time_dilation),
-                dilation=(1, time_dilation),
-            ),
-            ConvBNAct(
-                branch_channels,
-                branch_channels,
-                kernel_size=(3, 3),
-                padding=(1, time_dilation),
-                dilation=(1, time_dilation),
-            ),
+            nn.Conv2d(in_channels, out_channels // 2, kernel_size=(3, 3), padding=(2, 2), dilation=(2, 2), bias=False),
+            nn.BatchNorm2d(out_channels // 2),
+            nn.ReLU(inplace=True)
         )
+        self.fusion_conv = nn.Conv2d(out_channels, out_channels, kernel_size=1, bias=False)
+        self.fusion_bn = nn.BatchNorm2d(out_channels)
+    def forward(self, x):
+        merged = torch.cat([self.crackle_stream(x), self.wheeze_stream(x)], dim=1)
+        return F.relu(self.fusion_bn(self.fusion_conv(merged)))
 
-        self.fusion = ConvBNAct(
-            out_channels,
-            out_channels,
-            kernel_size=1,
-            activation=False,
-        )
-
-        if (
-            in_channels != out_channels
-            or stride != (1, 1)
-        ):
-            self.shortcut = ConvBNAct(
-                in_channels,
-                out_channels,
-                kernel_size=1,
-                stride=stride,
-                activation=False,
-            )
-        else:
-            self.shortcut = nn.Identity()
-
-        if dropout > 0:
-            self.dropout = nn.Dropout2d(
-                dropout
-            )
-        else:
-            self.dropout = nn.Identity()
-
-        self.activation = nn.SiLU(
-            inplace=True
-        )
-
-    def forward(
-        self,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        residual = self.shortcut(x)
-
-        crackle_feature = (
-            self.crackle_stream(x)
-        )
-
-        wheeze_feature = (
-            self.wheeze_stream(x)
-        )
-
-        merged = torch.cat(
-            [
-                crackle_feature,
-                wheeze_feature,
-            ],
-            dim=1,
-        )
-
-        merged = self.fusion(merged)
-        merged = self.dropout(merged)
-
-        return self.activation(
-            merged + residual
-        )
-
-
+# 主干网络
 class InnovativeResNet(nn.Module):
-    """
-    无 DANN 的双流残差注意力网络
-    + 训练期病理属性辅助头。
-
-    主分类头：
-        Normal / Crackle / Wheeze / Both
-
-    属性辅助头：
-        Crackle-present
-        Wheeze-present
-
-    属性头只参与训练辅助监督，
-    不参与最终四分类决策。
-    """
-
-    def __init__(
-        self,
-        num_classes: int = 4,
-        num_devices: int = 4,
-        feature_dim: int = 256,
-    ) -> None:
-        super().__init__()
-
-        # 仅保留参数兼容性。
-        del num_devices
-
-        self.feature_dim = int(
-            feature_dim
-        )
-
+    def __init__(self, num_classes=4):
+        super(InnovativeResNet, self).__init__()
         self.stem = nn.Sequential(
-            ConvBNAct(
-                1,
-                32,
-                kernel_size=(7, 7),
-                stride=(2, 1),
-                padding=(3, 3),
-            ),
-            nn.MaxPool2d(
-                kernel_size=(3, 3),
-                stride=(2, 2),
-                padding=1,
-            ),
+            nn.Conv2d(1, 32, kernel_size=7, stride=2, padding=3, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
         )
+        self.layer1 = MultiScalePhysicsBlock(32, 64)
+        self.layer2 = MultiScalePhysicsBlock(64, 128)
+        self.pool2 = nn.MaxPool2d(2, 2)
+        self.layer3 = MultiScalePhysicsBlock(128, 256)
+        self.pool3 = nn.MaxPool2d(2, 2)
+        self.ca = ChannelAttention(256)
+        self.sa = SpatialAttention()
+        self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.classifier = nn.Sequential(nn.Dropout(0.7), nn.Linear(256, num_classes))
 
-        self.stage1 = nn.Sequential(
-            MultiScaleResidualBlock(
-                32,
-                64,
-                time_dilation=2,
-                dropout=0.05,
-            ),
-            MultiScaleResidualBlock(
-                64,
-                64,
-                time_dilation=3,
-                dropout=0.05,
-            ),
-        )
-
-        self.stage2 = nn.Sequential(
-            MultiScaleResidualBlock(
-                64,
-                128,
-                stride=(2, 2),
-                time_dilation=3,
-                dropout=0.08,
-            ),
-            MultiScaleResidualBlock(
-                128,
-                128,
-                time_dilation=4,
-                dropout=0.08,
-            ),
-        )
-
-        self.stage3 = nn.Sequential(
-            MultiScaleResidualBlock(
-                128,
-                feature_dim,
-                stride=(2, 2),
-                time_dilation=4,
-                dropout=0.10,
-            ),
-            MultiScaleResidualBlock(
-                feature_dim,
-                feature_dim,
-                time_dilation=6,
-                dropout=0.10,
-            ),
-        )
-
-        self.attention = CBAM(
-            feature_dim
-        )
-
-        pooled_dim = (
-            feature_dim * 2
-        )
-
-        self.classifier = nn.Sequential(
-            nn.LayerNorm(
-                pooled_dim
-            ),
-            nn.Dropout(0.35),
-            nn.Linear(
-                pooled_dim,
-                128,
-            ),
-            nn.SiLU(inplace=True),
-            nn.Dropout(0.20),
-            nn.Linear(
-                128,
-                num_classes,
-            ),
-        )
-
-        # 属性头只在训练时提供辅助监督。
-        self.attribute_classifier = (
-            nn.Sequential(
-                nn.LayerNorm(
-                    pooled_dim
-                ),
-                nn.Dropout(0.20),
-                nn.Linear(
-                    pooled_dim,
-                    96,
-                ),
-                nn.SiLU(inplace=True),
-                nn.Dropout(0.10),
-                nn.Linear(
-                    96,
-                    2,
-                ),
-            )
-        )
-
-        self._initialize_weights()
-
-    def _initialize_weights(
-        self,
-    ) -> None:
-        for module in self.modules():
-            if isinstance(
-                module,
-                nn.Conv2d,
-            ):
-                nn.init.kaiming_normal_(
-                    module.weight,
-                    mode="fan_out",
-                    nonlinearity="relu",
-                )
-
-                if module.bias is not None:
-                    nn.init.zeros_(
-                        module.bias
-                    )
-
-            elif isinstance(
-                module,
-                nn.BatchNorm2d,
-            ):
-                nn.init.ones_(
-                    module.weight
-                )
-
-                nn.init.zeros_(
-                    module.bias
-                )
-
-            elif isinstance(
-                module,
-                nn.Linear,
-            ):
-                nn.init.trunc_normal_(
-                    module.weight,
-                    std=0.02,
-                )
-
-                if module.bias is not None:
-                    nn.init.zeros_(
-                        module.bias
-                    )
-
-    def extract_feature_map(
-        self,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
+    def forward(self, x):
         x = self.stem(x)
-        x = self.stage1(x)
-        x = self.stage2(x)
-        x = self.stage3(x)
-        x = self.attention(x)
+        x = self.layer1(x)
+        x = self.pool2(self.layer2(x))
+        x = self.pool3(self.layer3(x))
+        x = self.ca(x) * x
+        x = self.sa(x) * x
+        x = self.global_pool(x)
+        return self.classifier(torch.flatten(x, 1))
 
-        return x
 
-    def extract_features(
-        self,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        feature_map = (
-            self.extract_feature_map(x)
+# ==========================================
+# 变体 1：BaselineNet (最普通的基线模型)
+# 阉割了：双流多尺度物理块、通道注意力、空间注意力
+# 作用：代表传统的、没有医学机理的普通 CNN
+# ==========================================
+class SimpleBlock(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super(SimpleBlock, self).__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True)
         )
-
-        avg = feature_map.mean(
-            dim=(-2, -1)
-        )
-
-        mx = feature_map.amax(
-            dim=(-2, -1)
-        )
-
-        return torch.cat(
-            [avg, mx],
-            dim=1,
-        )
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        return_attributes: bool = False,
-    ):
-        features = (
-            self.extract_features(x)
-        )
-
-        class_logits = (
-            self.classifier(features)
-        )
-
-        if not return_attributes:
-            return class_logits
-
-        attribute_logits = (
-            self.attribute_classifier(
-                features
-            )
-        )
-
-        return (
-            class_logits,
-            attribute_logits,
-        )
-
-
-PathologyAwareResNet = InnovativeResNet
-
+    def forward(self, x):
+        return self.conv(x)
 
 class BaselineNet(nn.Module):
-    """普通 CNN 消融基线。"""
-
-    def __init__(
-        self,
-        num_classes: int = 4,
-    ) -> None:
-        super().__init__()
-
-        self.features = nn.Sequential(
-            ConvBNAct(
-                1,
-                32,
-                5,
-                stride=2,
-                padding=2,
-            ),
-            nn.MaxPool2d(2),
-            ConvBNAct(
-                32,
-                64,
-                3,
-                padding=1,
-            ),
-            nn.MaxPool2d(2),
-            ConvBNAct(
-                64,
-                128,
-                3,
-                padding=1,
-            ),
-            nn.MaxPool2d(2),
-            ConvBNAct(
-                128,
-                256,
-                3,
-                padding=1,
-            ),
-        )
-
-        self.classifier = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
-            nn.Dropout(0.35),
-            nn.Linear(
-                256,
-                num_classes,
-            ),
-        )
-
-    def forward(
-        self,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        x = self.features(x)
-
-        return self.classifier(x)
-
-
-class DualStreamNet(nn.Module):
-    """
-    保留双流残差块，
-    移除 CBAM 和属性辅助头。
-    """
-
-    def __init__(
-        self,
-        num_classes: int = 4,
-    ) -> None:
-        super().__init__()
-
+    def __init__(self, num_classes=4):
+        super(BaselineNet, self).__init__()
         self.stem = nn.Sequential(
-            ConvBNAct(
-                1,
-                32,
-                7,
-                stride=(2, 1),
-                padding=3,
-            ),
-            nn.MaxPool2d(
-                3,
-                stride=2,
-                padding=1,
-            ),
+            nn.Conv2d(1, 32, kernel_size=7, stride=2, padding=3, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
         )
+        # 用普通卷积块替换了你的双流物理块
+        self.layer1 = SimpleBlock(32, 64)
+        self.layer2 = SimpleBlock(64, 128)
+        self.pool2 = nn.MaxPool2d(2, 2)
+        self.layer3 = SimpleBlock(128, 256)
+        self.pool3 = nn.MaxPool2d(2, 2)
+        
+        # 彻底删除了注意力机制 (self.ca 和 self.sa)
+        self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.classifier = nn.Sequential(nn.Dropout(0.5), nn.Linear(256, num_classes))
 
-        self.blocks = nn.Sequential(
-            MultiScaleResidualBlock(
-                32,
-                64,
-            ),
-            MultiScaleResidualBlock(
-                64,
-                128,
-                stride=(2, 2),
-                time_dilation=3,
-            ),
-            MultiScaleResidualBlock(
-                128,
-                256,
-                stride=(2, 2),
-                time_dilation=4,
-            ),
-        )
-
-        self.classifier = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
-            nn.Dropout(0.35),
-            nn.Linear(
-                256,
-                num_classes,
-            ),
-        )
-
-    def forward(
-        self,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
+    def forward(self, x):
         x = self.stem(x)
-        x = self.blocks(x)
+        x = self.layer1(x)
+        x = self.pool2(self.layer2(x))
+        x = self.pool3(self.layer3(x))
+        x = self.global_pool(x)
+        return self.classifier(torch.flatten(x, 1))
 
-        return self.classifier(x)
+# ==========================================
+# 变体 2：DualStreamNet (只有双流，没有注意力)
+# 阉割了：通道注意力、空间注意力
+# 作用：证明注意力机制确实帮模型排除了底噪干扰
+# ==========================================
+class DualStreamNet(nn.Module):
+    def __init__(self, num_classes=4):
+        super(DualStreamNet, self).__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(1, 32, kernel_size=7, stride=2, padding=3, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+        )
+        # 保留了你的创新：双流物理块
+        self.layer1 = MultiScalePhysicsBlock(32, 64)
+        self.layer2 = MultiScalePhysicsBlock(64, 128)
+        self.pool2 = nn.MaxPool2d(2, 2)
+        self.layer3 = MultiScalePhysicsBlock(128, 256)
+        self.pool3 = nn.MaxPool2d(2, 2)
+        
+        # 删除了注意力机制
+        self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.classifier = nn.Sequential(nn.Dropout(0.5), nn.Linear(256, num_classes))
+
+    def forward(self, x):
+        x = self.stem(x)
+        x = self.layer1(x)
+        x = self.pool2(self.layer2(x))
+        x = self.pool3(self.layer3(x))
+        x = self.global_pool(x)
+        return self.classifier(torch.flatten(x, 1))
