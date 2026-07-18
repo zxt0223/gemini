@@ -1,747 +1,408 @@
-import argparse
-import json
-from dataclasses import fields
-from pathlib import Path
-from typing import Dict, List, Sequence
+import os
 
 import matplotlib.pyplot as plt
 import numpy as np
+import seaborn as sns
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.metrics import classification_report
+
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+)
 from torch.utils.data import DataLoader
+from torchaudio import transforms as T
 
-from dataset import (
-    CLASS_NAMES,
-    ICBHIDataset,
-)
+from dataset import ICBHIDataset
 from model import InnovativeResNet
-from train import (
-    Config,
-    MelFrontend,
-    calc_icbhi_score,
-    labels_to_attributes,
-    seed_everything,
-    seed_worker,
+
+
+# ============================================================
+# 基础配置
+# ============================================================
+TARGET_SEED = 24923
+
+MODEL_PATH = (
+    f"best_DS_MSAN_seed_"
+    f"{TARGET_SEED}_score_0.6439.pth"
 )
 
+FALLBACK_MODEL_PATH = "best_DS_MSAN_model.pth"
 
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description=(
-            "评估无 DANN、"
-            "属性辅助监督版 ICBHI 模型"
+AUDIO_DIR = (
+    "/group/chenjinming/zxt/gemini/"
+    "data/icbhi_dataset/audio_test_data"
+)
+
+CSV_PATH = (
+    "/group/chenjinming/zxt/gemini/"
+    "data/icbhi_dataset/metadata/metadata.csv"
+)
+
+CLASS_NAMES = [
+    "Normal",
+    "Crackle",
+    "Wheeze",
+    "Both",
+]
+
+
+# ============================================================
+# 兼容当前 Dataset 返回多个字段
+# ============================================================
+def unpack_batch(batch):
+    """
+    兼容 Dataset 返回：
+
+        waveform, label, metadata
+        waveform, label, device, patient
+        waveform, label, device, patient, filename
+        ...
+
+    评估时只使用前两个字段。
+    """
+
+    if not isinstance(batch, (tuple, list)):
+        raise TypeError(
+            "DataLoader 返回值必须是 tuple 或 list，"
+            f"当前类型为：{type(batch)}"
         )
+
+    if len(batch) < 2:
+        raise ValueError(
+            "Dataset 至少需要返回 waveform 和 label。"
+        )
+
+    waveforms = batch[0]
+    labels = batch[1]
+
+    return waveforms, labels
+
+
+# ============================================================
+# 兼容不同 checkpoint 格式
+# ============================================================
+def extract_state_dict(checkpoint):
+    """
+    支持：
+
+    1. 纯 state_dict；
+    2. {"state_dict": ...}；
+    3. {"model_state_dict": ...}；
+    4. {"selected_state_dict": ...}。
+    """
+
+    if not isinstance(checkpoint, dict):
+        raise TypeError(
+            "checkpoint 必须是字典，"
+            f"当前类型为：{type(checkpoint)}"
+        )
+
+    if "selected_state_dict" in checkpoint:
+        state_dict = checkpoint[
+            "selected_state_dict"
+        ]
+
+    elif "model_state_dict" in checkpoint:
+        state_dict = checkpoint[
+            "model_state_dict"
+        ]
+
+    elif "state_dict" in checkpoint:
+        state_dict = checkpoint[
+            "state_dict"
+        ]
+
+    else:
+        state_dict = checkpoint
+
+    cleaned_state_dict = {}
+
+    for key, value in state_dict.items():
+        if key.startswith("module."):
+            key = key[len("module."):]
+
+        cleaned_state_dict[key] = value
+
+    return cleaned_state_dict
+
+
+# ============================================================
+# 四分类 One-vs-Rest Macro 评分公式
+# ============================================================
+def calc_macro_score(y_true, y_pred):
+    """
+    这是当时计算 0.6439 使用的评分方式。
+
+    每个类别分别计算：
+
+        SE_i = TP_i / (TP_i + FN_i)
+        SP_i = TN_i / (TN_i + FP_i)
+
+    最后：
+
+        Macro-SE = mean(SE_0, SE_1, SE_2, SE_3)
+        Macro-SP = mean(SP_0, SP_1, SP_2, SP_3)
+
+        Score = (Macro-SE + Macro-SP) / 2
+
+    注意：
+    这不是 ICBHI 官方 60/40 比赛公式。
+    """
+
+    cm = confusion_matrix(
+        y_true,
+        y_pred,
+        labels=[0, 1, 2, 3],
     )
 
-    parser.add_argument(
-        "--checkpoints",
-        nargs="+",
-        required=True,
-        help=(
-            "一个或多个 best_checkpoint.pth；"
-            "多个时对四分类概率平均"
-        ),
+    sensitivity_list = []
+    specificity_list = []
+
+    total_samples = int(cm.sum())
+
+    for class_index in range(4):
+        true_positive = int(
+            cm[class_index, class_index]
+        )
+
+        false_negative = int(
+            cm[class_index, :].sum()
+            - true_positive
+        )
+
+        false_positive = int(
+            cm[:, class_index].sum()
+            - true_positive
+        )
+
+        true_negative = int(
+            total_samples
+            - true_positive
+            - false_negative
+            - false_positive
+        )
+
+        sensitivity_denominator = (
+            true_positive
+            + false_negative
+        )
+
+        specificity_denominator = (
+            true_negative
+            + false_positive
+        )
+
+        sensitivity = (
+            true_positive
+            / sensitivity_denominator
+            if sensitivity_denominator > 0
+            else 0.0
+        )
+
+        specificity = (
+            true_negative
+            / specificity_denominator
+            if specificity_denominator > 0
+            else 0.0
+        )
+
+        sensitivity_list.append(
+            float(sensitivity)
+        )
+
+        specificity_list.append(
+            float(specificity)
+        )
+
+    macro_sensitivity = float(
+        np.mean(sensitivity_list)
     )
 
-    parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=48,
+    macro_specificity = float(
+        np.mean(specificity_list)
     )
 
-    parser.add_argument(
-        "--num-workers",
-        type=int,
-        default=4,
-    )
-
-    parser.add_argument(
-        "--tta",
-        action="store_true",
-    )
-
-    parser.add_argument(
-        "--tta-shift",
-        type=int,
-        default=4,
-    )
-
-    parser.add_argument(
-        "--output-dir",
-        default="evaluation_attr_aux",
-    )
-
-    return parser.parse_args()
-
-
-def safe_torch_load(
-    path: str,
-    device: torch.device,
-):
-    try:
-        return torch.load(
-            path,
-            map_location=device,
-            weights_only=False,
-        )
-
-    except TypeError:
-        return torch.load(
-            path,
-            map_location=device,
-        )
-
-
-def config_from_checkpoint(
-    payload: Dict,
-) -> Config:
-    cfg = Config()
-
-    stored = payload.get(
-        "config",
-        {},
-    )
-
-    valid_names = {
-        field.name
-        for field in fields(Config)
-    }
-
-    for name, value in stored.items():
-        if name in valid_names:
-            setattr(
-                cfg,
-                name,
-                value,
-            )
-
-    return cfg
-
-
-def load_models(
-    paths: Sequence[str],
-    device: torch.device,
-):
-    models: List[
-        InnovativeResNet
-    ] = []
-
-    reference_cfg = None
-
-    compatibility_keys = [
-        "sample_rate",
-        "duration",
-        "n_fft",
-        "win_length",
-        "hop_length",
-        "n_mels",
-        "f_min",
-        "f_max",
-        "top_db",
-        "feature_dim",
-    ]
-
-    for path in paths:
-        payload = safe_torch_load(
-            path,
-            device,
-        )
-
-        cfg = config_from_checkpoint(
-            payload
-        )
-
-        if reference_cfg is None:
-            reference_cfg = cfg
-
-        else:
-            for key in compatibility_keys:
-                if (
-                    getattr(cfg, key)
-                    != getattr(
-                        reference_cfg,
-                        key,
-                    )
-                ):
-                    raise ValueError(
-                        "融合 checkpoint "
-                        f"配置不一致: {path} "
-                        f"的 {key}="
-                        f"{getattr(cfg, key)}，"
-                        "期望 "
-                        f"{getattr(reference_cfg, key)}"
-                    )
-
-        model = InnovativeResNet(
-            num_classes=4,
-            feature_dim=cfg.feature_dim,
-        ).to(device)
-
-        state = (
-            payload.get(
-                "selected_state_dict"
-            )
-            or payload.get(
-                "ema_state_dict"
-            )
-            or payload.get(
-                "model_state_dict"
-            )
-            or payload
-        )
-
-        cleaned = {
-            str(key).removeprefix(
-                "module."
-            ): value
-            for key, value
-            in state.items()
-        }
-
-        model.load_state_dict(
-            cleaned,
-            strict=True,
-        )
-
-        model.eval()
-        models.append(model)
-
-        print(
-            f"✅ 已加载: {path} | "
-            f"source="
-            f"{payload.get('selected_source', 'unknown')}"
-        )
-
-    if reference_cfg is None:
-        raise RuntimeError(
-            "没有加载任何 checkpoint。"
-        )
+    score = (
+        macro_sensitivity
+        + macro_specificity
+    ) / 2.0
 
     return (
-        models,
-        reference_cfg,
+        score,
+        macro_sensitivity,
+        macro_specificity,
+        cm,
+        sensitivity_list,
+        specificity_list,
     )
 
 
+# ============================================================
+# 安全时间平移
+# ============================================================
 def safe_time_shift(
-    spec: torch.Tensor,
-    shift_frames: int,
-) -> torch.Tensor:
+    mel_spectrograms,
+    shift_frames,
+):
+    """
+    沿时间维进行零填充平移。
+
+    输入形状：
+        [Batch, Channel, Frequency, Time]
+
+    shift_frames > 0：
+        向右平移，左侧补零。
+
+    shift_frames < 0：
+        向左平移，右侧补零。
+    """
+
     if shift_frames == 0:
-        return spec
+        return mel_spectrograms
 
-    time_length = spec.size(-1)
-
-    floor = spec.amin(
-        dim=(-2, -1),
-        keepdim=True,
-    )
-
-    if (
-        abs(shift_frames)
-        >= time_length
-    ):
-        return (
-            floor.expand_as(spec)
-            .clone()
-        )
-
-    shifted = (
-        floor.expand_as(spec)
-        .clone()
+    shifted = torch.zeros_like(
+        mel_spectrograms
     )
 
     if shift_frames > 0:
         shifted[
             ...,
-            shift_frames:
-        ] = spec[
+            shift_frames:,
+        ] = mel_spectrograms[
             ...,
-            :-shift_frames
+            :-shift_frames,
         ]
 
     else:
-        shift = -shift_frames
-
         shifted[
             ...,
-            :-shift
-        ] = spec[
+            :shift_frames,
+        ] = mel_spectrograms[
             ...,
-            shift:
+            -shift_frames:,
         ]
 
     return shifted
 
 
-@torch.inference_mode()
-def model_outputs(
-    model: InnovativeResNet,
-    spec: torch.Tensor,
+# ============================================================
+# 绘制混淆矩阵
+# ============================================================
+def plot_confusion_matrix(
+    cm,
+    class_names,
+    png_path="confusion_matrix_06439.png",
+    pdf_path="confusion_matrix_06439.pdf",
 ):
-    (
-        class_logits,
-        attr_logits,
-    ) = model(
-        spec,
-        return_attributes=True,
-    )
+    """
+    绘制按真实类别归一化的混淆矩阵，
+    同时显示百分比和原始数量。
+    """
 
-    class_probs = F.softmax(
-        class_logits.float(),
-        dim=1,
-    )
-
-    attr_probs = torch.sigmoid(
-        attr_logits.float()
-    )
-
-    return (
-        class_probs,
-        attr_probs,
-    )
-
-
-@torch.inference_mode()
-def predict(
-    models,
-    frontend,
-    loader,
-    device,
-    tta: bool,
-    shift_frames: int,
-):
-    labels_all: List[int] = []
-    preds_original: List[int] = []
-    preds_tta: List[int] = []
-
-    attr_targets_all = []
-    attr_probs_all = []
-
-    for (
-        waveforms,
-        labels,
-        _,
-        _,
-    ) in loader:
-        waveforms = waveforms.to(
-            device,
-            non_blocking=True,
-        )
-
-        spec = frontend(
-            waveforms.float(),
-            augment=False,
-        )
-
-        original_probs = torch.zeros(
-            waveforms.size(0),
-            4,
-            device=device,
-            dtype=torch.float32,
-        )
-
-        original_attr_probs = (
-            torch.zeros(
-                waveforms.size(0),
-                2,
-                device=device,
-                dtype=torch.float32,
-            )
-        )
-
-        tta_probs = torch.zeros_like(
-            original_probs
-        )
-
-        for model in models:
-            (
-                class_probs,
-                attr_probs,
-            ) = model_outputs(
-                model,
-                spec,
-            )
-
-            original_probs += (
-                class_probs
-            )
-
-            original_attr_probs += (
-                attr_probs
-            )
-
-            if tta:
-                (
-                    left_probs,
-                    _,
-                ) = model_outputs(
-                    model,
-                    safe_time_shift(
-                        spec,
-                        -shift_frames,
-                    ),
-                )
-
-                (
-                    right_probs,
-                    _,
-                ) = model_outputs(
-                    model,
-                    safe_time_shift(
-                        spec,
-                        shift_frames,
-                    ),
-                )
-
-                tta_probs += (
-                    0.60 * class_probs
-                    + 0.20 * left_probs
-                    + 0.20 * right_probs
-                )
-
-        original_probs /= len(
-            models
-        )
-
-        original_attr_probs /= len(
-            models
-        )
-
-        preds_original.extend(
-            original_probs.argmax(
-                dim=1
-            ).cpu().tolist()
-        )
-
-        if tta:
-            tta_probs /= len(models)
-
-            preds_tta.extend(
-                tta_probs.argmax(
-                    dim=1
-                ).cpu().tolist()
-            )
-
-        labels_all.extend(
-            labels.tolist()
-        )
-
-        attr_targets_all.append(
-            labels_to_attributes(
-                labels
-            ).long()
-        )
-
-        attr_probs_all.append(
-            original_attr_probs.cpu()
-        )
-
-    return (
-        labels_all,
-        preds_original,
-        preds_tta,
-        torch.cat(
-            attr_targets_all,
-            dim=0,
-        ),
-        torch.cat(
-            attr_probs_all,
-            dim=0,
-        ),
-    )
-
-
-def save_confusion_matrix(
-    cm: np.ndarray,
-    path: Path,
-    title: str,
-) -> None:
     row_sum = cm.sum(
         axis=1,
         keepdims=True,
     )
 
-    normalized = np.divide(
-        cm,
+    cm_normalized = np.divide(
+        cm.astype(np.float64),
         row_sum,
         out=np.zeros_like(
             cm,
-            dtype=float,
+            dtype=np.float64,
         ),
         where=row_sum != 0,
     )
 
-    fig, ax = plt.subplots(
-        figsize=(8, 6)
+    annotations = np.empty_like(
+        cm,
+        dtype=object,
     )
 
-    image = ax.imshow(
-        normalized,
-        vmin=0.0,
-        vmax=1.0,
-    )
-
-    fig.colorbar(
-        image,
-        ax=ax,
-        label=(
-            "Row-normalized proportion"
-        ),
-    )
-
-    ax.set_xticks(
-        range(4),
-        CLASS_NAMES,
-    )
-
-    ax.set_yticks(
-        range(4),
-        CLASS_NAMES,
-    )
-
-    ax.set_xlabel(
-        "Predicted class"
-    )
-
-    ax.set_ylabel(
-        "True class"
-    )
-
-    ax.set_title(title)
-
-    for row in range(4):
-        for col in range(4):
-            ax.text(
-                col,
-                row,
-                (
-                    f"{normalized[row, col]:.1%}"
-                    f"\n({cm[row, col]})"
-                ),
-                ha="center",
-                va="center",
+    for row_index in range(
+        cm.shape[0]
+    ):
+        for column_index in range(
+            cm.shape[1]
+        ):
+            annotations[
+                row_index,
+                column_index,
+            ] = (
+                f"{cm_normalized[row_index, column_index]:.2%}\n"
+                f"({cm[row_index, column_index]})"
             )
 
-    fig.tight_layout()
+    plt.figure(
+        figsize=(9, 7)
+    )
 
-    fig.savefig(
-        path,
+    sns.heatmap(
+        cm_normalized,
+        annot=annotations,
+        fmt="",
+        cmap="Blues",
+        xticklabels=class_names,
+        yticklabels=class_names,
+        linewidths=1,
+        linecolor="black",
+        cbar_kws={
+            "label": "Prediction proportion"
+        },
+    )
+
+    plt.title(
+        "Confusion Matrix of DS-MSAN",
+        fontsize=14,
+        fontweight="bold",
+        pad=18,
+    )
+
+    plt.ylabel(
+        "True class",
+        fontsize=12,
+        fontweight="bold",
+    )
+
+    plt.xlabel(
+        "Predicted class",
+        fontsize=12,
+        fontweight="bold",
+    )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        png_path,
         dpi=300,
         bbox_inches="tight",
     )
 
-    plt.close(fig)
+    plt.savefig(
+        pdf_path,
+        bbox_inches="tight",
+    )
 
+    plt.close()
 
-def report(
-    name: str,
-    labels,
-    preds,
-    output_dir: Path,
-):
-    (
-        score,
-        se,
-        sp,
-        cm,
-        recalls,
-    ) = calc_icbhi_score(
-        labels,
-        preds,
+    print(
+        f"✅ 混淆矩阵 PNG 已保存: {png_path}"
     )
 
     print(
-        "\n" + "=" * 72
+        f"✅ 混淆矩阵 PDF 已保存: {pdf_path}"
     )
 
-    print(name)
 
-    print(
-        f"ICBHI Score : "
-        f"{score:.4f}"
-    )
-
-    print(
-        f"Sensitivity : "
-        f"{se:.4f}"
-    )
-
-    print(
-        f"Specificity : "
-        f"{sp:.4f}"
-    )
-
-    print(
-        "Confusion matrix:"
-    )
-
-    print(cm)
-
-    print(
-        classification_report(
-            labels,
-            preds,
-            labels=[0, 1, 2, 3],
-            target_names=CLASS_NAMES,
-            digits=4,
-            zero_division=0,
-        )
-    )
-
-    safe_name = (
-        name.lower()
-        .replace(" ", "_")
-    )
-
-    save_confusion_matrix(
-        cm,
-        output_dir
-        / f"{safe_name}.png",
-        name,
-    )
-
-    return {
-        "name": name,
-
-        "score": float(score),
-
-        "sensitivity": float(se),
-
-        "specificity": float(sp),
-
-        "confusion_matrix": (
-            cm.tolist()
-        ),
-
-        "class_recall": {
-            class_name: float(value)
-            for class_name, value
-            in zip(
-                CLASS_NAMES,
-                recalls,
-            )
-        },
-    }
-
-
-def attribute_report(
-    targets: torch.Tensor,
-    probabilities: torch.Tensor,
-):
-    predictions = (
-        probabilities >= 0.5
-    ).long()
-
-    names = [
-        "Crackle-present",
-        "Wheeze-present",
-    ]
-
-    result = {}
-
-    print(
-        "\nAttribute auxiliary-head report "
-        "(not used for final class decision)"
-    )
-
-    for index, name in enumerate(
-        names
-    ):
-        target = targets[:, index]
-        prediction = (
-            predictions[:, index]
-        )
-
-        tp = int(
-            (
-                (target == 1)
-                & (prediction == 1)
-            ).sum()
-        )
-
-        fn = int(
-            (
-                (target == 1)
-                & (prediction == 0)
-            ).sum()
-        )
-
-        tn = int(
-            (
-                (target == 0)
-                & (prediction == 0)
-            ).sum()
-        )
-
-        fp = int(
-            (
-                (target == 0)
-                & (prediction == 1)
-            ).sum()
-        )
-
-        if tp + fn:
-            recall = (
-                tp / (tp + fn)
-            )
-        else:
-            recall = 0.0
-
-        if tn + fp:
-            specificity = (
-                tn / (tn + fp)
-            )
-        else:
-            specificity = 0.0
-
-        accuracy = (
-            (tp + tn)
-            / max(
-                1,
-                tp + tn + fp + fn,
-            )
-        )
-
-        print(
-            f"{name}: "
-            f"Recall={recall:.4f}, "
-            f"Specificity={specificity:.4f}, "
-            f"Accuracy={accuracy:.4f}"
-        )
-
-        result[name] = {
-            "recall": float(recall),
-
-            "specificity": float(
-                specificity
-            ),
-
-            "accuracy": float(
-                accuracy
-            ),
-
-            "tp": tp,
-            "fn": fn,
-            "tn": tn,
-            "fp": fp,
-        }
-
-    return result
-
-
-def main():
-    args = parse_args()
-
-    output_dir = Path(
-        args.output_dir
-    )
-
-    output_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+# ============================================================
+# 主评估程序
+# ============================================================
+def evaluate_model():
+    print("=" * 72)
+    print("🚀 启动 DS-MSAN 0.6439 权重评估程序")
+    print("=" * 72)
 
     device = torch.device(
         "cuda"
@@ -749,129 +410,343 @@ def main():
         else "cpu"
     )
 
-    (
-        models,
-        cfg,
-    ) = load_models(
-        args.checkpoints,
-        device,
+    print(
+        f"运行设备: {device}"
     )
 
-    seed_everything(
-        cfg.seed
-    )
+    # --------------------------------------------------------
+    # 寻找目标权重
+    # --------------------------------------------------------
+    model_path = MODEL_PATH
 
-    frontend = MelFrontend(
-        cfg
-    ).to(device).eval()
+    if not os.path.exists(model_path):
+        print(
+            "⚠️ 未找到指定的 0.6439 权重："
+            f"{model_path}"
+        )
+
+        if os.path.exists(
+            FALLBACK_MODEL_PATH
+        ):
+            model_path = (
+                FALLBACK_MODEL_PATH
+            )
+
+            print(
+                "⚠️ 改为加载备用权重："
+                f"{model_path}"
+            )
+
+        else:
+            print(
+                "❌ 当前目录中也不存在备用权重："
+                f"{FALLBACK_MODEL_PATH}"
+            )
+
+            print(
+                "请先确认以下文件是否存在："
+            )
+
+            print(
+                "  "
+                "best_DS_MSAN_seed_24923_"
+                "score_0.6439.pth"
+            )
+
+            return
+
+    # --------------------------------------------------------
+    # 特征提取
+    #
+    # 这是 0.6439 评估代码对应的参数：
+    # n_mels=128
+    # f_min=50
+    # f_max=2500
+    # --------------------------------------------------------
+    mel_transform = nn.Sequential(
+        T.MelSpectrogram(
+            sample_rate=16000,
+            n_fft=1024,
+            hop_length=512,
+            n_mels=128,
+            f_min=50.0,
+            f_max=2500.0,
+        ),
+
+        T.AmplitudeToDB(
+            stype="power",
+            top_db=80,
+        ),
+    ).to(device)
+
+    # --------------------------------------------------------
+    # 测试数据
+    # --------------------------------------------------------
+    print("📦 正在加载测试集...")
 
     test_dataset = ICBHIDataset(
-        data_path=cfg.audio_dir,
+        data_path=AUDIO_DIR,
         split="test",
-        metadatafile=cfg.csv_path,
-        duration=cfg.duration,
-        samplerate=cfg.sample_rate,
-        training=False,
-        cache=True,
+        metadatafile=CSV_PATH,
     )
 
-    loader = DataLoader(
+    test_loader = DataLoader(
         test_dataset,
-        batch_size=args.batch_size,
+        batch_size=32,
         shuffle=False,
-        num_workers=args.num_workers,
+        num_workers=4,
         pin_memory=(
             device.type == "cuda"
         ),
-        persistent_workers=(
-            args.num_workers > 0
-        ),
-        worker_init_fn=seed_worker,
-        generator=(
-            torch.Generator()
-            .manual_seed(
-                cfg.seed
-            )
-        ),
-    )
-
-    (
-        labels,
-        original_preds,
-        tta_preds,
-        attr_targets,
-        attr_probs,
-    ) = predict(
-        models,
-        frontend,
-        loader,
-        device,
-        tta=args.tta,
-        shift_frames=args.tta_shift,
-    )
-
-    results = [
-        report(
-            (
-                "Attribute-auxiliary "
-                "original or ensemble"
-            ),
-            labels,
-            original_preds,
-            output_dir,
-        )
-    ]
-
-    if args.tta:
-        results.append(
-            report(
-                (
-                    "Attribute-auxiliary "
-                    "conservative TTA"
-                ),
-                labels,
-                tta_preds,
-                output_dir,
-            )
-        )
-
-    attrs = attribute_report(
-        attr_targets,
-        attr_probs,
-    )
-
-    payload = {
-        "classification_results": (
-            results
-        ),
-
-        "attribute_auxiliary_results": (
-            attrs
-        ),
-
-        "decision_rule": (
-            "four-class head only; "
-            "attribute head not fused"
-        ),
-    }
-
-    (
-        output_dir
-        / "metrics.json"
-    ).write_text(
-        json.dumps(
-            payload,
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+        drop_last=False,
     )
 
     print(
-        "✅ 指标与混淆矩阵"
-        f"已保存到: {output_dir}"
+        f"测试样本数: {len(test_dataset)}"
+    )
+
+    # --------------------------------------------------------
+    # 模型
+    # --------------------------------------------------------
+    model = InnovativeResNet(
+        num_classes=4
+    ).to(device)
+
+    print(
+        f"🔗 正在加载权重: {model_path}"
+    )
+
+    checkpoint = torch.load(
+        model_path,
+        map_location=device,
+    )
+
+    state_dict = extract_state_dict(
+        checkpoint
+    )
+
+    try:
+        model.load_state_dict(
+            state_dict,
+            strict=True,
+        )
+
+    except RuntimeError as error:
+        print(
+            "❌ 权重与当前 model.py 不匹配。"
+        )
+
+        print(
+            "这通常说明当前 model.py "
+            "不是生成 0.6439 权重时的模型结构。"
+        )
+
+        raise error
+
+    model.eval()
+
+    # --------------------------------------------------------
+    # 三视角安全 TTA
+    # --------------------------------------------------------
+    all_labels = []
+    all_predictions = []
+
+    print(
+        "🔍 开始三视角安全 TTA 推理："
+    )
+
+    print(
+        "   1. 原始频谱"
+    )
+
+    print(
+        "   2. 时间轴左移 4 帧"
+    )
+
+    print(
+        "   3. 时间轴右移 4 帧"
+    )
+
+    with torch.no_grad():
+        for batch in test_loader:
+            waveforms, labels = unpack_batch(
+                batch
+            )
+
+            waveforms = waveforms.to(
+                device,
+                non_blocking=True,
+            )
+
+            mel_spectrograms = (
+                mel_transform(
+                    waveforms
+                )
+            )
+
+            # 视角 1：原始频谱
+            original_logits = model(
+                mel_spectrograms
+            )
+
+            original_probabilities = (
+                F.softmax(
+                    original_logits,
+                    dim=1,
+                )
+            )
+
+            # 视角 2：时间轴左移 4 帧
+            left_shifted_mels = (
+                safe_time_shift(
+                    mel_spectrograms,
+                    shift_frames=-4,
+                )
+            )
+
+            left_logits = model(
+                left_shifted_mels
+            )
+
+            left_probabilities = (
+                F.softmax(
+                    left_logits,
+                    dim=1,
+                )
+            )
+
+            # 视角 3：时间轴右移 4 帧
+            right_shifted_mels = (
+                safe_time_shift(
+                    mel_spectrograms,
+                    shift_frames=4,
+                )
+            )
+
+            right_logits = model(
+                right_shifted_mels
+            )
+
+            right_probabilities = (
+                F.softmax(
+                    right_logits,
+                    dim=1,
+                )
+            )
+
+            # 三视角概率平均
+            final_probabilities = (
+                original_probabilities
+                + left_probabilities
+                + right_probabilities
+            ) / 3.0
+
+            predictions = torch.argmax(
+                final_probabilities,
+                dim=1,
+            )
+
+            all_predictions.extend(
+                predictions.detach()
+                .cpu()
+                .numpy()
+                .tolist()
+            )
+
+            all_labels.extend(
+                labels.detach()
+                .cpu()
+                .numpy()
+                .tolist()
+            )
+
+    # --------------------------------------------------------
+    # 指标
+    # --------------------------------------------------------
+    (
+        score,
+        macro_sensitivity,
+        macro_specificity,
+        cm,
+        class_sensitivity,
+        class_specificity,
+    ) = calc_macro_score(
+        all_labels,
+        all_predictions,
+    )
+
+    print("\n" + "=" * 72)
+    print("📋 分类报告")
+    print("=" * 72)
+
+    print(
+        classification_report(
+            all_labels,
+            all_predictions,
+            labels=[0, 1, 2, 3],
+            target_names=CLASS_NAMES,
+            digits=4,
+            zero_division=0,
+        )
+    )
+
+    print("=" * 72)
+    print("📊 四类别 One-vs-Rest 指标")
+    print("=" * 72)
+
+    print(
+        f"{'Class':<10}"
+        f"{'Sensitivity':>16}"
+        f"{'Specificity':>16}"
+    )
+
+    print("-" * 42)
+
+    for class_index, class_name in enumerate(
+        CLASS_NAMES
+    ):
+        print(
+            f"{class_name:<10}"
+            f"{class_sensitivity[class_index]:>16.4f}"
+            f"{class_specificity[class_index]:>16.4f}"
+        )
+
+    print("-" * 42)
+
+    print(
+        f"Macro-SE : "
+        f"{macro_sensitivity:.4f}"
+    )
+
+    print(
+        f"Macro-SP : "
+        f"{macro_specificity:.4f}"
+    )
+
+    print(
+        f"最终 Score: "
+        f"{score:.4f}"
+    )
+
+    print("\n混淆矩阵：")
+    print(cm)
+
+    print("=" * 72)
+
+    # --------------------------------------------------------
+    # 保存混淆矩阵
+    # --------------------------------------------------------
+    plot_confusion_matrix(
+        cm,
+        CLASS_NAMES,
+        png_path=(
+            "confusion_matrix_06439.png"
+        ),
+        pdf_path=(
+            "confusion_matrix_06439.pdf"
+        ),
     )
 
 
 if __name__ == "__main__":
-    main()
+    evaluate_model()
